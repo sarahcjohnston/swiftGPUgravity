@@ -199,3 +199,89 @@ EXTRA_DIST = testReading.sh makeInput.py testActivePair.sh \
              test27cellsStars.sh test27cellsStarsPerturbed.sh star_tolerance_27_normal.dat \
              star_tolerance_27_perturbed.dat star_tolerance_27_perturbed_h.dat star_tolerance_27_perturbed_h2.dat \
              testNeutrinoCosmology.dat testNeutrinoCosmology.sh testCustomMPI.sh
+
+# GPU builds: SWIFT's headers include the GPU runtime headers and the library
+# calls the GPU launch code, so every test needs the GPU include path and the
+# device objects of the swift binary (built in the top directory).
+if HAVEGPU
+AM_CFLAGS += $(GPU_CPPFLAGS)
+GPU_SWIFT_OBJECTS = $(top_builddir)/gpu_grav.o $(top_builddir)/gpu_hydro.o \
+                    $(addprefix $(top_builddir)/,$(GPU_DLINK_OBJECT))
+COMMON_LIBS += $(GPU_SWIFT_OBJECTS) $(GPU_LDFLAGS) $(GPU_LIBS)
+
+# One recursive make brings all the GPU objects up to date (the top-level
+# rules know their dependencies); the stamp is touched only when one of
+# them changed, so the tests are relinked only then.
+gpu-objects.stamp: FORCE
+	cd $(top_builddir) && $(MAKE) $(AM_MAKEFLAGS) $(notdir $(GPU_SWIFT_OBJECTS))
+	@for o in $(GPU_SWIFT_OBJECTS); do \
+	  if test ! -f $@ || test "$$o" -nt $@; then touch $@ || exit 1; break; fi; \
+	done
+
+$(check_PROGRAMS): gpu-objects.stamp
+endif
+
+CLEANFILES = gpu-objects.stamp
+
+.PHONY: FORCE
+FORCE:
+
+# GPU tests: built and run only in CUDA builds. testGpuKernel and
+# testGpuHydroPairs exit with code 77 (SKIP) when the CUDA runtime reports
+# no device, and 99 (hard error) on any other CUDA error.
+EXTRA_DIST += gpu/testGpuKernel.c gpu/testGpuKernelDevice.cu gpu/testGpuHydroPairsDevice.cu \
+              gpu/hydro_recursion.h
+
+if HAVECUDA
+TESTS += testGpuKernel testGpuHydroPairs testGpuHydroRecursion
+check_PROGRAMS += testGpuKernel testGpuHydroPairs testGpuHydroRecursion
+
+# Device code of the tests, compiled like the GPU code of SWIFT itself; the
+# compilers write each object's header dependencies into a .d file.
+GPU_TEST_COMPILE = $(GPUCC) -c $(GPU_CPPFLAGS) $(GPU_FLAGS) -I$(top_srcdir)/src -I$(top_builddir)
+
+# As in the top-level Makefile, regenerate missing dependency files by
+# rebuilding the corresponding object.
+gpu/testGpuKernelDevice.d gpu/testGpuHydroPairsDevice.d gpu/testGpuKernelHost.d:
+
+gpu/testGpuKernelDevice.o: $(srcdir)/gpu/testGpuKernelDevice.cu gpu/testGpuKernelDevice.d Makefile
+	@$(MKDIR_P) gpu
+	$(GPU_TEST_COMPILE) $(srcdir)/gpu/testGpuKernelDevice.cu -o $@ -MD -MF gpu/testGpuKernelDevice.d -MT $@
+
+gpu/testGpuHydroPairsDevice.o: $(srcdir)/gpu/testGpuHydroPairsDevice.cu gpu/testGpuHydroPairsDevice.d Makefile
+	@$(MKDIR_P) gpu
+	$(GPU_TEST_COMPILE) $(srcdir)/gpu/testGpuHydroPairsDevice.cu -o $@ -MD -MF gpu/testGpuHydroPairsDevice.d -MT $@
+
+# testGpuKernel checks that the device kernel is the same formula as the
+# host kernel. The device uses strict IEEE arithmetic (-fmad=false), so the
+# host side of this test is compiled and linked with strict arithmetic too:
+# no CFLAGS, whose -ffast-math changes the last bits of W and dW and, at the
+# link, adds crtfastmath (flush-to-zero). It needs neither libswiftsim nor
+# the swift device objects (it compiles its own copy of the device kernel),
+# so it replaces AM_LDFLAGS and the link command.
+GPU_KERNEL_TEST_HOST_CFLAGS = -O2 -fno-fast-math -ffp-contract=off
+
+gpu/testGpuKernelHost.o: $(srcdir)/gpu/testGpuKernel.c gpu/testGpuKernelHost.d Makefile
+	@$(MKDIR_P) gpu
+	$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(AM_CFLAGS) $(CPPFLAGS) $(GPU_KERNEL_TEST_HOST_CFLAGS) -c $(srcdir)/gpu/testGpuKernel.c -o $@ -MD -MF gpu/testGpuKernelHost.d -MT $@
+
+-include gpu/testGpuKernelDevice.d gpu/testGpuHydroPairsDevice.d gpu/testGpuKernelHost.d
+
+testGpuKernel_SOURCES =
+testGpuKernel_LDFLAGS = $(GPU_LDFLAGS)
+testGpuKernel_LDADD = gpu/testGpuKernelHost.o gpu/testGpuKernelDevice.o $(GPU_LIBS) -lm
+testGpuKernel_DEPENDENCIES = gpu/testGpuKernelHost.o gpu/testGpuKernelDevice.o
+testGpuKernel_LINK = $(CCLD) $(GPU_KERNEL_TEST_HOST_CFLAGS) $(testGpuKernel_LDFLAGS) $(LDFLAGS) -o $@
+
+# testGpuHydroPairs calls the production GPU launch functions (gpu_hydro.o)
+testGpuHydroPairs_SOURCES = gpu/testGpuHydroPairs.c
+testGpuHydroPairs_LDADD = gpu/testGpuHydroPairsDevice.o
+testGpuHydroPairs_DEPENDENCIES = gpu/testGpuHydroPairsDevice.o
+
+# testGpuHydroRecursion runs the host side of the GPU hydro recursion only
+# (no device needed)
+testGpuHydroRecursion_SOURCES = gpu/testGpuHydroRecursion.c
+
+CLEANFILES += gpu/testGpuKernelHost.o gpu/testGpuKernelDevice.o gpu/testGpuHydroPairsDevice.o \
+              gpu/testGpuKernelHost.d gpu/testGpuKernelDevice.d gpu/testGpuHydroPairsDevice.d
+endif

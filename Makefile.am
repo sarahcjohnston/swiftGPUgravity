@@ -98,14 +98,32 @@ GPU_DEVICE_OBJECTS += gpu_hydro.o
 
 GPU_OBJECTS = $(GPU_DEVICE_OBJECTS) $(GPU_DLINK_OBJECT)
 
-swift_DEPENDENCIES = $(GPU_OBJECTS)
-swift_mpi_DEPENDENCIES = $(GPU_OBJECTS)
+# EXTRA_*_DEPENDENCIES adds to the dependencies Automake derives from
+# *_LDADD (the libraries), so that the executables are also relinked when
+# only the host code changes.
+EXTRA_swift_DEPENDENCIES = $(GPU_OBJECTS)
+EXTRA_swift_mpi_DEPENDENCIES = $(GPU_OBJECTS)
 
-gpu_grav.o: src/gpu_gravity_offload.cu
-	$(GPUCC) $(GPU_COMPILE_MODE_FLAGS) src/gpu_gravity_offload.cu -o gpu_grav.o $(GPU_CPPFLAGS) $(GPU_FLAGS) -I./src -I.
+# The compiler writes the headers each object depends on into a .d file next
+# to it, so that changing a header rebuilds the device code. The objects also
+# depend on config.h and on the Makefile (rewritten by configure, and when a
+# rule changes), which covers a reconfigure and objects built before their .d
+# file existed (the particle layouts depend on the configuration).
+GPU_OBJECT_DEPS = config.h Makefile
 
-gpu_hydro.o: src/cuda/gpu_launch.cu
-	$(GPUCC) $(GPU_COMPILE_MODE_FLAGS) src/cuda/gpu_launch.cu -o gpu_hydro.o $(GPU_CPPFLAGS) $(GPU_FLAGS) -I./src -I.
+# An object without its header dependencies is unsafe to reuse. Empty
+# rules let make rebuild the object and its .d file in a single invocation.
+gpu_grav.d gpu_hydro.d:
+
+gpu_grav.o: src/gpu_gravity_offload.cu $(GPU_OBJECT_DEPS) gpu_grav.d
+	$(GPUCC) $(GPU_COMPILE_MODE_FLAGS) src/gpu_gravity_offload.cu -o gpu_grav.o $(GPU_CPPFLAGS) $(GPU_FLAGS) -I./src -I. -MD -MF gpu_grav.d -MT gpu_grav.o
+
+gpu_hydro.o: src/cuda/gpu_launch.cu $(GPU_OBJECT_DEPS) gpu_hydro.d
+	$(GPUCC) $(GPU_COMPILE_MODE_FLAGS) src/cuda/gpu_launch.cu -o gpu_hydro.o $(GPU_CPPFLAGS) $(GPU_FLAGS) -I./src -I. -MD -MF gpu_hydro.d -MT gpu_hydro.o
+
+-include gpu_grav.d gpu_hydro.d
+
+CLEANFILES = $(GPU_OBJECTS) gpu_grav.d gpu_hydro.d
 
 gpu_link.o: $(GPU_DEVICE_OBJECTS)
 	$(GPUCC) $(GPU_DEVICE_LINK_FLAGS) $(GPU_DEVICE_OBJECTS) -o gpu_link.o $(GPU_FLAGS) $(GPU_DEVICE_LINK_LIBS)

@@ -27,6 +27,8 @@ extern "C" {
 
 #include "gpu_mapping.h"
 
+int gpu_upload_kernel_hydro_tables(void);
+
 void gpu_launch_density(
     const struct gpu_part_send_d* __restrict__ d_parts_send,
     struct gpu_part_recv_d* __restrict__ d_parts_recv,

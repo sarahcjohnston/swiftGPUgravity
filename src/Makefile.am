@@ -559,6 +559,7 @@ nobase_noinst_HEADERS += gpu_pack_metadata.h
 nobase_noinst_HEADERS += runner_gpu_pack_functions.h
 nobase_noinst_HEADERS += runner_doiact_functions_hydro_gpu.h
 nobase_noinst_HEADERS += cuda/cuda_config.h
+nobase_noinst_HEADERS += cuda/gpu_hydro_guards.h
 nobase_noinst_HEADERS += cuda/gpu_offload_data.h
 nobase_noinst_HEADERS += cuda/gpu_utils.h
 nobase_noinst_HEADERS += cuda/gpu_part_structs.h

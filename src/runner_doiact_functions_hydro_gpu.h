@@ -27,6 +27,7 @@ extern "C" {
 #include "active.h"
 #include "error.h"
 #include "inline.h"
+#include "minmax.h"
 #include "runner.h"
 #include "runner_gpu_pack_functions.h"
 #include "scheduler.h"
@@ -53,6 +54,253 @@ cell_is_active_hydro_inc_tops(const struct cell *c,
 }
 
 /**
+ * @brief Can active particles of cell c belong to the level of c (or above)?
+ *
+ * cell_set_part_h_depth() assigns a particle to the level of c when
+ * h >= c->h_min_allowed, which is the same float as the h_max_allowed of the
+ * progeny. The geometric recursion criteria (kernel_gamma * h_max against
+ * 0.5 * dmin) are rounded differently, so on their own they can let the
+ * recursion go below the level of a particle with h at the boundary; the
+ * unpack (depth_h >= leaf depth) then drops it. This test uses the same bound
+ * as the depth assignment.
+ */
+__attribute__((always_inline)) INLINE static int runner_gpu_level_has_parts(
+    const struct cell *c) {
+  return c->hydro.h_max_active >= c->h_min_allowed;
+}
+
+/**
+ * @brief Does cell c currently hold active particles that cannot be treated
+ * in its progeny, for a self interaction of the given (gather) subtype?
+ *
+ * The GPU gather recursion decides where to stop from the smoothing lengths
+ * recorded at unskip time (h_max_old). The drift and the ghost can grow h
+ * after that. This uses the same up-to-date criteria as the CPU recursion
+ * (DOSUB_SELF1 for density and gradient, DOSUB_SELF2 for a type-2 gradient)
+ * and the depth-assignment boundary (runner_gpu_level_has_parts()).
+ */
+__attribute__((always_inline)) INLINE static int
+runner_gpu_level_has_large_parts_self(const struct cell *c,
+                                      const enum task_subtypes subtype) {
+
+  /* The force loop never gets here: its GPU leaves are chosen so that no
+   * active particle belongs to a level above them
+   * (runner_gpu_can_recurse_self). */
+  if (subtype == task_subtype_force) {
+    error("The GPU force loop has no CPU depth fallback.");
+    return 0;
+#if defined(EXTRA_HYDRO_LOOP_TYPE2)
+  } else if (subtype == task_subtype_gradient) {
+    return !cell_can_recurse_in_subself2_hydro_task(c) ||
+           runner_gpu_level_has_parts(c);
+#endif
+  } else {
+    return !cell_can_recurse_in_subself_hydro_task(c) ||
+           runner_gpu_level_has_parts(c);
+  }
+}
+
+/**
+ * @brief Same as runner_gpu_level_has_large_parts_self() for a pair of cells
+ * (DOSUB_PAIR1 for density and gradient, DOSUB_PAIR2 for force).
+ */
+__attribute__((always_inline)) INLINE static int
+runner_gpu_level_has_large_parts_pair(const struct cell *ci,
+                                      const struct cell *cj,
+                                      const enum task_subtypes subtype) {
+
+  /* The force loop never gets here: its GPU leaves are chosen so that no
+   * active particle belongs to a level above them
+   * (runner_gpu_can_recurse_pair). */
+  if (subtype == task_subtype_force) {
+    error("The GPU force loop has no CPU depth fallback.");
+    return 0;
+#if defined(EXTRA_HYDRO_LOOP_TYPE2)
+  } else if (subtype == task_subtype_gradient) {
+    return !cell_can_recurse_in_subpair2_hydro_task(ci) ||
+           !cell_can_recurse_in_subpair2_hydro_task(cj) ||
+           runner_gpu_level_has_parts(ci) || runner_gpu_level_has_parts(cj);
+#endif
+  } else {
+    return !cell_can_recurse_in_subpair_hydro_task(ci) ||
+           !cell_can_recurse_in_subpair_hydro_task(cj) ||
+           runner_gpu_level_has_parts(ci) || runner_gpu_level_has_parts(cj);
+  }
+}
+
+/**
+ * @brief Largest smoothing length of the particles of c for the force
+ * recursion: the largest of the value recorded at unskip time (h_max_old),
+ * the current value for all particles (h_max) and for the active ones
+ * (h_max_active). A particle whose h has shrunk since unskip, or a large
+ * inactive neighbour, cannot let the recursion go further down than before.
+ */
+__attribute__((always_inline)) INLINE static float runner_gpu_force_h_max(
+    const struct cell *c) {
+  return max3(c->hydro.h_max_old, c->hydro.h_max, c->hydro.h_max_active);
+}
+
+/**
+ * @brief Kernel support plus drift of the particles of c for the force
+ * recursion of a pair (runner_gpu_force_h_max() and the larger of
+ * dx_max_part_old and dx_max_part).
+ */
+__attribute__((always_inline)) INLINE static float runner_gpu_force_reach(
+    const struct cell *c) {
+  return kernel_gamma * runner_gpu_force_h_max(c) +
+         max(c->hydro.dx_max_part_old, c->hydro.dx_max_part);
+}
+
+/**
+ * @brief Has an active particle of the task cell c grown beyond c?
+ *
+ * Such a particle has depth_h < c->depth. The GPU unpack only keeps
+ * particles with depth_h >= leaf depth, so it would get no contribution
+ * from the task. The CPU keeps it when it treats c as a leaf (DOSUB_SELF*
+ * and DOSUB_PAIR* start with below_h_max = 0), and drops it, like the GPU,
+ * when it has to recurse below c. Running the task on the CPU gives the CPU
+ * result in both cases. Top-level cells are excluded (depth_h >= 0).
+ */
+__attribute__((always_inline)) INLINE static int runner_gpu_task_cell_outgrown(
+    const struct cell *c) {
+  return c->depth > 0 && c->hydro.h_max_active >= c->h_max_allowed;
+}
+
+/**
+ * @brief Can the hydro task t be offloaded to the GPU? Tasks whose cells
+ * hold active particles that have grown beyond them run on the CPU
+ * (runner_gpu_task_cell_outgrown()).
+ */
+__attribute__((always_inline)) INLINE static int
+runner_gpu_can_offload_hydro_task(const struct task *t) {
+  if (t->ci != NULL && runner_gpu_task_cell_outgrown(t->ci)) return 0;
+  if (t->cj != NULL && runner_gpu_task_cell_outgrown(t->cj)) return 0;
+  return 1;
+}
+
+/**
+ * @brief Can the GPU recursion go below cell c for a self interaction?
+ *
+ * Density and gradient (gather loops): the smoothing lengths recorded at
+ * unskip time, as before; particles that have grown since are treated by
+ * the CPU depth fallback.
+ *
+ * Force (symmetric loop, r < max(H_i, H_j)): the largest of the smoothing
+ * lengths recorded at unskip time (the criterion used before), the current
+ * ones of all particles and those of the active particles
+ * (runner_gpu_force_h_max()), and no active particle may belong to this level
+ * (runner_gpu_level_has_parts()). The GPU therefore never goes below a level
+ * where either the previous GPU criterion or the CPU criterion (DOSUB_SELF2)
+ * stops, and force needs no CPU depth fallback. This does not address
+ * interactions the child-pair stencil of a pair does not visit; see
+ * runner_gpu_can_recurse_pair().
+ */
+__attribute__((always_inline)) INLINE static int runner_gpu_can_recurse_self(
+    const struct cell *c, const enum task_subtypes subtype) {
+
+  if (subtype == task_subtype_force)
+    return c->split &&
+           (kernel_gamma * runner_gpu_force_h_max(c) < 0.5f * c->dmin) &&
+           !runner_gpu_level_has_parts(c);
+  return cell_can_recurse_in_self_hydro_task(c);
+}
+
+/**
+ * @brief Same as runner_gpu_can_recurse_self() for a pair of cells.
+ *
+ * Force: for both cells, the largest smoothing length as for a self
+ * interaction plus the larger of the drift recorded at unskip time and the
+ * current one, against half the cell size (the form of the per-cell
+ * criterion DOSUB_PAIR2 uses). Like the CPU criterion, this is checked per
+ * cell: a particle of one cell that drifts towards a large particle of the
+ * other can reach it from a child pair the stencil does not visit. This
+ * case is shared with the CPU recursion and not addressed here.
+ */
+__attribute__((always_inline)) INLINE static int runner_gpu_can_recurse_pair(
+    const struct cell *ci, const struct cell *cj,
+    const enum task_subtypes subtype) {
+
+  if (subtype == task_subtype_force)
+    return ci->split && cj->split &&
+           (runner_gpu_force_reach(ci) < 0.5f * ci->dmin) &&
+           (runner_gpu_force_reach(cj) < 0.5f * cj->dmin) &&
+           !runner_gpu_level_has_parts(ci) && !runner_gpu_level_has_parts(cj);
+  return cell_can_recurse_in_pair_hydro_task(ci) &&
+         cell_can_recurse_in_pair_hydro_task(cj);
+}
+
+/**
+ * @brief CPU treatment, at the level of cell c, of the active particles whose
+ * smoothing length belongs to this level (h in [dmin/2, dmin) / kernel_gamma).
+ *
+ * These are exactly the particles the GPU path cannot treat in the leaves
+ * below c: the GPU unpack only keeps particles with depth_h >= leaf depth.
+ * This is the call DOSUB_SELF makes at such a level on the CPU
+ * (limit_min_h = limit_max_h = 1), so only particles with
+ * depth_h == c->depth are updated and nothing is counted twice.
+ *
+ * Must be called with the task's cell locks held: c is the task's cell or
+ * one of its descendants.
+ */
+static void runner_gpu_cpu_level_self(struct runner *r, struct cell *c,
+                                      const enum task_subtypes subtype) {
+
+  if (subtype == task_subtype_density) {
+    runner_doself1_branch_density(r, c, /*limit_h_min=*/1, /*limit_h_max=*/1);
+#ifdef EXTRA_HYDRO_LOOP
+  } else if (subtype == task_subtype_gradient) {
+#ifdef EXTRA_HYDRO_LOOP_TYPE2
+    runner_doself2_branch_gradient(r, c, /*limit_h_min=*/1, /*limit_h_max=*/1);
+#else
+    runner_doself1_branch_gradient(r, c, /*limit_h_min=*/1, /*limit_h_max=*/1);
+#endif
+#endif
+  } else {
+    error("Invalid hydro GPU subtype %s.", subtaskID_names[subtype]);
+  }
+}
+
+/**
+ * @brief Same as runner_gpu_cpu_level_self() for a pair of cells at the same
+ * level. ci and cj must already be ordered by space_getsid_and_swap_cells().
+ *
+ * As in DOSUB_PAIR, the cells are sorted first if needed: since h_max has
+ * changed we may not have sorted at this level.
+ */
+static void runner_gpu_cpu_level_pair(struct runner *r, struct cell *ci,
+                                      struct cell *cj, const int sid,
+                                      const enum task_subtypes subtype) {
+
+  if (!(ci->hydro.sorted & (1 << sid)) ||
+      ci->hydro.dx_max_sort_old > ci->dmin * space_maxreldx) {
+    runner_do_hydro_sort(r, ci, (1 << sid), /*cleanup=*/0, /*lock=*/1,
+                         /*rt_request=*/0, /*clock=*/0);
+  }
+  if (!(cj->hydro.sorted & (1 << sid)) ||
+      cj->hydro.dx_max_sort_old > cj->dmin * space_maxreldx) {
+    runner_do_hydro_sort(r, cj, (1 << sid), /*cleanup=*/0, /*lock=*/1,
+                         /*rt_request=*/0, /*clock=*/0);
+  }
+
+  if (subtype == task_subtype_density) {
+    runner_dopair1_branch_density(r, ci, cj, /*limit_h_min=*/1,
+                                  /*limit_h_max=*/1);
+#ifdef EXTRA_HYDRO_LOOP
+  } else if (subtype == task_subtype_gradient) {
+#ifdef EXTRA_HYDRO_LOOP_TYPE2
+    runner_dopair2_branch_gradient(r, ci, cj, /*limit_h_min=*/1,
+                                   /*limit_h_max=*/1);
+#else
+    runner_dopair1_branch_gradient(r, ci, cj, /*limit_h_min=*/1,
+                                   /*limit_h_max=*/1);
+#endif
+#endif
+  } else {
+    error("Invalid hydro GPU subtype %s.", subtaskID_names[subtype]);
+  }
+}
+
+/**
  * @brief recurse into a pair of cells and recusrively identify all cell-cell
  * interactions.
  *
@@ -68,7 +316,8 @@ static void runner_dopair_gpu_recurse(const struct runner *r,
                                       const struct scheduler *s,
                                       struct gpu_offload_data *restrict buf,
                                       struct cell *ci, struct cell *cj,
-                                      const int depth, const char timer) {
+                                      const int depth, const char timer,
+                                      const enum task_subtypes subtype) {
 
   /* Note: Can't inline a recursive function... */
 
@@ -92,8 +341,15 @@ static void runner_dopair_gpu_recurse(const struct runner *r,
   const int sid = space_getsid_and_swap_cells(e->s, &ci, &cj, shift);
 
   /* Recurse? */
-  if (cell_can_recurse_in_pair_hydro_task(ci) &&
-      cell_can_recurse_in_pair_hydro_task(cj)) {
+  if (runner_gpu_can_recurse_pair(ci, cj, subtype)) {
+
+    /* We go deeper because the smoothing lengths recorded at unskip time
+     * fit the progeny. If some particles have grown since and no longer fit,
+     * the GPU leaves below will not update them: treat them here on the CPU,
+     * as DOSUB_PAIR does at such a level. */
+    if (subtype != task_subtype_force &&
+        runner_gpu_level_has_large_parts_pair(ci, cj, subtype))
+      runner_gpu_cpu_level_pair((struct runner *)r, ci, cj, sid, subtype);
 
     struct cell_split_pair *csp = &cell_split_pairs[sid];
 
@@ -102,7 +358,7 @@ static void runner_dopair_gpu_recurse(const struct runner *r,
       const int pjd = csp->pairs[k].pjd;
       if (ci->progeny[pid] != NULL && cj->progeny[pjd] != NULL) {
         runner_dopair_gpu_recurse(r, s, buf, ci->progeny[pid], cj->progeny[pjd],
-                                  depth + 1, /*timer=*/0);
+                                  depth + 1, /*timer=*/0, subtype);
       }
     }
   } else {
@@ -145,7 +401,8 @@ static void runner_doself_gpu_recurse(const struct runner *r,
                                       const struct scheduler *s,
                                       struct gpu_offload_data *restrict buf,
                                       struct cell *ci, const int depth,
-                                      const char timer) {
+                                      const char timer,
+                                      const enum task_subtypes subtype) {
 
   /* Note: Can't inline a recursive function... */
 
@@ -165,16 +422,24 @@ static void runner_doself_gpu_recurse(const struct runner *r,
   struct cell **cj_leaves = md->cj_leaves;
 
   /* Recurse? */
-  if (cell_can_recurse_in_self_hydro_task(ci)) {
+  if (runner_gpu_can_recurse_self(ci, subtype)) {
+
+    /* We go deeper because the smoothing lengths recorded at unskip time
+     * fit the progeny. If some particles have grown since and no longer fit,
+     * the GPU leaves below will not update them: treat them here on the CPU,
+     * as DOSUB_SELF does at such a level. */
+    if (subtype != task_subtype_force &&
+        runner_gpu_level_has_large_parts_self(ci, subtype))
+      runner_gpu_cpu_level_self((struct runner *)r, ci, subtype);
 
     for (int k = 0; k < 8; k++) {
       if (ci->progeny[k] != NULL) {
         runner_doself_gpu_recurse(r, s, buf, ci->progeny[k], depth + 1,
-                                  /*timer=*/0);
+                                  /*timer=*/0, subtype);
         for (int j = k + 1; j < 8; j++) {
           if (ci->progeny[j] != NULL) {
             runner_dopair_gpu_recurse(r, s, buf, ci->progeny[k], ci->progeny[j],
-                                      depth + 1, /*timer=*/0);
+                                      depth + 1, /*timer=*/0, subtype);
           }
         }
       }
@@ -345,7 +610,9 @@ __attribute__((always_inline)) INLINE static int runner_GPU_offload_switch(const
   buf->md.n_active_leaves = 0;
   /*TODO: Need to time this separately to ensure we are not wasting too much time here*/
   for(int i = 0; i < e->s->nr_local_cells; i++){
-	runner_self_recurse_and_test_active(r, s, buf, &e->s->cells_top[i], /*depth=*/0, /*timer=*/1);
+    runner_self_recurse_and_test_active(
+        r, s, buf, &e->s->cells_top[e->s->local_cells_top[i]], /*depth=*/0,
+        /*timer=*/1);
   }
   /* We want to have at least one full pack of leaf computations per thread
    * If we do not have enough run on the CPU.
@@ -763,6 +1030,9 @@ for (int u = 0; u < md->n_unique; ++u) {
 
         const struct gpu_part_data_f *p =
             &buf->parts_send_f[k].p_data;
+
+        /* Only inhibited particles may carry the h = 0 sentinel. */
+        if (p->timebin_minngbtimebin.x == time_bin_inhibited) continue;
 
         if (!(p->z_h.y > 0.0) ||
             !(p->vx_m.w > 0.f) ||
@@ -1409,7 +1679,8 @@ static void runner_doself_gpu_density(const struct runner *r,
   buf->md.task_n_leaves = 0;
 
   /* Collect cell interaction data recursively*/
-  runner_doself_gpu_recurse(r, s, buf, t->ci, /*depth=*/0, /*timer=*/1);
+  runner_doself_gpu_recurse(r, s, buf, t->ci, /*depth=*/0, /*timer=*/1,
+                            t->subtype);
 
   /* pack the data and run, if enough data has been gathered */
   runner_gpu_pack_and_launch(r, s, buf, t, stream, d_a, d_H);
@@ -1436,7 +1707,8 @@ static void runner_doself_gpu_gradient(const struct runner *r,
   buf->md.task_n_leaves = 0;
 
   /* Pack the data. */
-  runner_doself_gpu_recurse(r, s, buf, t->ci, /*depth=*/0, /*timer=*/1);
+  runner_doself_gpu_recurse(r, s, buf, t->ci, /*depth=*/0, /*timer=*/1,
+                            t->subtype);
 
   /* pack the data and run, if enough data has been gathered */
   runner_gpu_pack_and_launch(r, s, buf, t, stream, d_a, d_H);
@@ -1462,7 +1734,8 @@ static void runner_doself_gpu_force(const struct runner *r, struct scheduler *s,
   buf->md.task_n_leaves = 0;
 
   /* Collect cell interaction data recursively*/
-  runner_doself_gpu_recurse(r, s, buf, t->ci, /*depth=*/0, /*timer=*/1);
+  runner_doself_gpu_recurse(r, s, buf, t->ci, /*depth=*/0, /*timer=*/1,
+                            t->subtype);
 
   runner_gpu_pack_and_launch(r, s, buf, t, stream, d_a, d_H);
 
@@ -1492,7 +1765,8 @@ static void runner_dopair_gpu_density(const struct runner *r,
   buf->md.task_n_leaves = 0;
 
   /* Collect cell interaction data recursively*/
-  runner_dopair_gpu_recurse(r, s, buf, ci, cj, /*depth=*/0, /*timer=*/1);
+  runner_dopair_gpu_recurse(r, s, buf, ci, cj, /*depth=*/0, /*timer=*/1,
+                            t->subtype);
 
   /* pack the data and run, if enough data has been gathered */
   runner_gpu_pack_and_launch(r, s, buf, t, stream, d_a, d_H);
@@ -1522,7 +1796,8 @@ static void runner_dopair_gpu_gradient(const struct runner *r,
   buf->md.task_n_leaves = 0;
 
   /* Collect cell interaction data recursively */
-  runner_dopair_gpu_recurse(r, s, buf, ci, cj, /*depth=*/0, /*timer=*/1);
+  runner_dopair_gpu_recurse(r, s, buf, ci, cj, /*depth=*/0, /*timer=*/1,
+                            t->subtype);
 
   /* pack the data and run, if enough data has been gathered */
   runner_gpu_pack_and_launch(r, s, buf, t, stream, d_a, d_H);
@@ -1551,7 +1826,8 @@ static void runner_dopair_gpu_force(const struct runner *r, struct scheduler *s,
   buf->md.task_n_leaves = 0;
 
   /* Collect cell interaction data recursively*/
-  runner_dopair_gpu_recurse(r, s, buf, ci, cj, /*depth=*/0, /*timer=*/1);
+  runner_dopair_gpu_recurse(r, s, buf, ci, cj, /*depth=*/0, /*timer=*/1,
+                            t->subtype);
 
   /* pack the data and run, if enough data has been gathered */
   runner_gpu_pack_and_launch(r, s, buf, t, stream, d_a, d_H);

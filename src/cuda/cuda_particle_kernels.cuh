@@ -109,6 +109,11 @@ __device__ __forceinline__ void neighbour_interactions_density(
   float4 res_rho = make_float4(0.f, 0.f, 0.f, 0.f);
   /* curl of velocity (3 coordinates), velocity divergence */
   float4 res_rot = make_float4(0.f, 0.f, 0.f, 0.f);
+#if defined(CHEMISTRY_EAGLE)
+  /* neighbour sums of the smoothed abundances */
+  float res_chem[GPU_HYDRO_CHEM_COUNT];
+  for (int k = 0; k < GPU_HYDRO_CHEM_COUNT; k++) res_chem[k] = 0.f;
+#endif
 
   /*const to avoid div by zero*/
   //  constexpr float eps = 1e-24f;
@@ -175,8 +180,9 @@ __device__ __forceinline__ void neighbour_interactions_density(
       /*Commit but don't sync, syncing is done at the end of computations*/
       GPU_PIPELINE_COMMIT();
     }
-    /* Run computations on the current tile (buf)*/
-    if (i_in_range) {
+    /* Run computations on the current tile (buf). Inhibited particles are
+     * packed with h = 0 and are never updated. */
+    if (i_in_range && hi > 0.f) {
       /* Start the neighbour interactions */
 #pragma unroll 4
       for (int t = 0; t < tileCount; ++t) {
@@ -191,6 +197,9 @@ __device__ __forceinline__ void neighbour_interactions_density(
             s_x_y[buf * GPU_THREAD_BLOCK_SIZE + t];  // unshifted
         const double2 pj_z_h =
             s_z_h[buf * GPU_THREAD_BLOCK_SIZE + t];  // unshifted
+        /* Skip inhibited neighbours (packed with h = 0), as the CPU does,
+         * before they are used in any way. */
+        if (!(pj_z_h.y > 0.)) continue;
         const float4 pj_vel = s_vx_m[buf * GPU_THREAD_BLOCK_SIZE + t];
 
         const float xj = (pj_x_y.x - shift_j_d.x);
@@ -205,7 +214,9 @@ __device__ __forceinline__ void neighbour_interactions_density(
         const float r2 = fmaf(xij, xij, fmaf(yij, yij, zij * zij));
         if (r2 >= hig2) continue;
 
-        const float inv_r = rsqrtf(r2);
+        /* Match the CPU SPHENIX zero-separation safeguard (r ? 1/r : 0). */
+
+        const float inv_r = (r2 > 0.f) ? rsqrtf(r2) : 0.f;
         /* Recover some data */
         const float r = r2 * inv_r;
         /* Get the kernel for hi. */
@@ -221,6 +232,15 @@ __device__ __forceinline__ void neighbour_interactions_density(
         res_rho.y -= mj * tmp;
         res_rho.z += wi;
         res_rho.w -= tmp;
+
+#if defined(CHEMISTRY_EAGLE)
+        /* runner_iact_nonsym_chemistry(): m_j * X_j * W(r_ij, h_i), read
+         * straight from global memory for accepted neighbours only. */
+        const float mj_wi = mj * wi;
+        const float *chj = d_parts_send[j_idx].p_data.chem;
+        for (int k = 0; k < GPU_HYDRO_CHEM_COUNT; k++)
+          res_chem[k] += mj_wi * chj[k];
+#endif
 
         const float faci = mj * wi_dx * inv_r;
 
@@ -258,6 +278,10 @@ __device__ __forceinline__ void neighbour_interactions_density(
     atomicAdd(&d_parts_recv[i_id].rot_vx_div_v.y, res_rot.y);
     atomicAdd(&d_parts_recv[i_id].rot_vx_div_v.z, res_rot.z);
     atomicAdd(&d_parts_recv[i_id].rot_vx_div_v.w, res_rot.w);
+#if defined(CHEMISTRY_EAGLE)
+    for (int k = 0; k < GPU_HYDRO_CHEM_COUNT; k++)
+      atomicAdd(&d_parts_recv[i_id].smoothed_chem[k], res_chem[k]);
+#endif
   }
 }
 /*For use in optimising the kernel in-case we have greatly disparate cell-sizes:
@@ -268,6 +292,10 @@ struct density_block_partial {
   float4 rho;
   /* curl of velocity and velocity divergence */
   float4 rot;
+#if defined(CHEMISTRY_EAGLE)
+  /* neighbour sums of the smoothed abundances */
+  float chem[GPU_HYDRO_CHEM_COUNT];
+#endif
   /*Do any "j" particles in this block interact with the particle i we are reducing values for?*/
   int has_neighbour;
 };
@@ -331,10 +359,17 @@ __device__ __forceinline__ void neighbour_interactions_density_j_parallel(
   float vyj = 0.f;
   float vzj = 0.f;
   float mj = 0.f;
+#if defined(CHEMISTRY_EAGLE)
+  float chj[GPU_HYDRO_CHEM_COUNT];
+  for (int k = 0; k < GPU_HYDRO_CHEM_COUNT; k++) chj[k] = 0.f;
+#endif
 
   /*Get properties (position, velocity, mass) needed for particle j*/
+  /* Inhibited particles are packed with h = 0 and are never used. */
+  bool j_live = false;
   if (j_in_range) {
     const struct gpu_part_data_d pj = d_parts_send[j_id].p_data;
+    j_live = (pj.z_h.y > 0.);
     xj = (float)(pj.x_y.x - shift_j_d.x);
     yj = (float)(pj.x_y.y - shift_j_d.y);
     zj = (float)(pj.z_h.x - shift_j_d.z);
@@ -342,6 +377,9 @@ __device__ __forceinline__ void neighbour_interactions_density_j_parallel(
     vyj = pj.vx_m.y;
     vzj = pj.vx_m.z;
     mj = pj.vx_m.w;
+#if defined(CHEMISTRY_EAGLE)
+    for (int k = 0; k < GPU_HYDRO_CHEM_COUNT; k++) chj[k] = pj.chem[k];
+#endif
   }
 
   /* Every block (of j particles) loops over all target particles in cell i. */
@@ -368,9 +406,12 @@ __device__ __forceinline__ void neighbour_interactions_density_j_parallel(
     density_block_partial local;
     local.rho = make_float4(0.f, 0.f, 0.f, 0.f);
     local.rot = make_float4(0.f, 0.f, 0.f, 0.f);
+#if defined(CHEMISTRY_EAGLE)
+    for (int k = 0; k < GPU_HYDRO_CHEM_COUNT; k++) local.chem[k] = 0.f;
+#endif
     local.has_neighbour = 0;
 
-    if (j_in_range && j_id != i_id) {
+    if (j_live && (hi > 0.f) && j_id != i_id) {
 
       /* Now get stuff done*/
       const float xij = xi - xj;
@@ -383,7 +424,9 @@ __device__ __forceinline__ void neighbour_interactions_density_j_parallel(
        * based on the target particle's smoothing length hi. */
       if (r2 < hig2) {
 
-        const float inv_r = rsqrtf(r2);
+        /* Match the CPU SPHENIX zero-separation safeguard (r ? 1/r : 0). */
+
+        const float inv_r = (r2 > 0.f) ? rsqrtf(r2) : 0.f;
         /* Recover some data */
         const float r = r2 * inv_r;
         /* Get the kernel for hi. */
@@ -399,6 +442,13 @@ __device__ __forceinline__ void neighbour_interactions_density_j_parallel(
         local.rho.y -= mj * tmp;
         local.rho.z += wi;
         local.rho.w -= tmp;
+
+#if defined(CHEMISTRY_EAGLE)
+        /* runner_iact_nonsym_chemistry(): m_j * X_j * W(r_ij, h_i) */
+        const float mj_wi = mj * wi;
+        for (int k = 0; k < GPU_HYDRO_CHEM_COUNT; k++)
+          local.chem[k] += mj_wi * chj[k];
+#endif
 
         const float faci = mj * wi_dx * inv_r;
 
@@ -442,6 +492,10 @@ __device__ __forceinline__ void neighbour_interactions_density_j_parallel(
         s_partial[tid].rot.y += s_partial[tid + offset].rot.y;
         s_partial[tid].rot.z += s_partial[tid + offset].rot.z;
         s_partial[tid].rot.w += s_partial[tid + offset].rot.w;
+#if defined(CHEMISTRY_EAGLE)
+        for (int k = 0; k < GPU_HYDRO_CHEM_COUNT; k++)
+          s_partial[tid].chem[k] += s_partial[tid + offset].chem[k];
+#endif
         /* OR-reduce the neighbour flags so s_partial[0].has_neighbour is 1 if any
          * thread in this block found a j-particle that interacts with the current
          * target particle i. This lets us avoid global atomics when no block/i-particle
@@ -462,6 +516,10 @@ __device__ __forceinline__ void neighbour_interactions_density_j_parallel(
         atomicAdd(&d_parts_recv[i_id].rot_vx_div_v.y, result.rot.y);
         atomicAdd(&d_parts_recv[i_id].rot_vx_div_v.z, result.rot.z);
         atomicAdd(&d_parts_recv[i_id].rot_vx_div_v.w, result.rot.w);
+#if defined(CHEMISTRY_EAGLE)
+        for (int k = 0; k < GPU_HYDRO_CHEM_COUNT; k++)
+          atomicAdd(&d_parts_recv[i_id].smoothed_chem[k], result.chem[k]);
+#endif
       }
     }
 
@@ -813,8 +871,9 @@ __device__ __forceinline__ void neighbour_interactions_gradient(
       /*Commit but don't sync, syncing is done at the end of computations*/
       GPU_PIPELINE_COMMIT();
     }
-    /* Run computations on the current tile (buf)*/
-    if (i_in_range) {
+    /* Run computations on the current tile (buf). Inhibited particles are
+     * packed with h = 0 and are never updated. */
+    if (i_in_range && hi > 0.f) {
       /* Start the neighbour interactions */
 #pragma unroll 4
       for (int t = 0; t < tileCount; ++t) {
@@ -831,6 +890,9 @@ __device__ __forceinline__ void neighbour_interactions_gradient(
             s_x_y[buf * GPU_THREAD_BLOCK_SIZE + t];  // unshifted
         const double2 pj_z_h =
             s_z_h[buf * GPU_THREAD_BLOCK_SIZE + t];  // unshifted
+        /* Skip inhibited neighbours (packed with h = 0), as the CPU does,
+         * before they are used in any way. */
+        if (!(pj_z_h.y > 0.)) continue;
         const float4 pj_vx_m = s_vx_m[buf * GPU_THREAD_BLOCK_SIZE + t];
         /*Get rho, visc, energy and speed of sound*/
         const float4 pj_u_rho_c_aviscmax =
@@ -864,7 +926,8 @@ __device__ __forceinline__ void neighbour_interactions_gradient(
         const float aviscj = pj_avisc_vsig.x;
 
         avisc_maxi = fmaxf(avisc_maxi, aviscj);
-        const float inv_r = rsqrtf(r2);
+        /* Match the CPU SPHENIX zero-separation safeguard (r ? 1/r : 0). */
+        const float inv_r = (r2 > 0.f) ? rsqrtf(r2) : 0.f;
         const float r = r2 * inv_r;
 
         const float dvx = vxi - vxj;
@@ -1008,9 +1071,12 @@ __device__ __forceinline__ void neighbour_interactions_gradient_j_parallel(
   float aviscj = 0.f;
 
   /*Get properties (position, velocity, mass) needed for particle j*/
+  /* Inhibited particles are packed with h = 0 and are never used. */
+  bool j_live = false;
   if (j_in_range) {
 
     const struct gpu_part_data_g pj = d_parts_send[j_id].p_data;
+    j_live = (pj.z_h.y > 0.);
 
     xj = (float)(pj.x_y.x - shift_j_d.x);
     yj = (float)(pj.x_y.y - shift_j_d.y);
@@ -1073,7 +1139,7 @@ __device__ __forceinline__ void neighbour_interactions_gradient_j_parallel(
     local.lapu = 0.f;
     local.has_neighbour = 0;
 
-    if (j_in_range && j_id != i_id) {
+    if (j_live && (hi > 0.f) && j_id != i_id) {
 
       /* Now get stuff done*/
       const float xij = xi - xj;
@@ -1088,7 +1154,9 @@ __device__ __forceinline__ void neighbour_interactions_gradient_j_parallel(
 
         local.aviscmax = fmaxf(local.aviscmax, aviscj);
 
-        const float inv_r = rsqrtf(r2);
+        /* Match the CPU SPHENIX zero-separation safeguard (r ? 1/r : 0). */
+
+        const float inv_r = (r2 > 0.f) ? rsqrtf(r2) : 0.f;
         /* Recover some data */
         const float r = r2 * inv_r;
         /* Get the kernel for hi. */
@@ -1539,8 +1607,9 @@ __device__ __forceinline__ void neighbour_interactions_force(
       GPU_PIPELINE_COMMIT();
     }
 
-    /* Run computations on the current tile (buf)*/
-    if (i_in_range) {
+    /* Run computations on the current tile (buf). Inhibited particles are
+     * packed with h = 0 and are never updated. */
+    if (i_in_range && hi > 0.f) {
       /* Start the neighbour interactions */
 #pragma unroll 4
       for (int t = 0; t < tileCount; ++t) {
@@ -1557,6 +1626,9 @@ __device__ __forceinline__ void neighbour_interactions_force(
             s_x_y[buf * GPU_THREAD_BLOCK_SIZE + t];  // unshifted
         const double2 pj_z_h =
             s_z_h[buf * GPU_THREAD_BLOCK_SIZE + t];  // unshifted
+        /* Skip inhibited neighbours (packed with h = 0), as the CPU does,
+         * before they are used in any way. */
+        if (!(pj_z_h.y > 0.)) continue;
 
         /*Calculate particle position relative to cell position and get
          * smoothing length*/
@@ -1836,9 +1908,12 @@ __device__ __forceinline__ void neighbour_interactions_force_j_parallel(
   int timebin_j = 0;
 
   /*Get properties (position, velocity, mass, etc.) needed for particle j*/
+  /* Inhibited particles are packed with h = 0 and are never used. */
+  bool j_live = false;
   if (j_in_range) {
 
     const struct gpu_part_data_f pj = d_parts_send[j_id].p_data;
+    j_live = (pj.z_h.y > 0.);
 
     xj = (float)(pj.x_y.x - shift_j_d.x);
     yj = (float)(pj.x_y.y - shift_j_d.y);
@@ -1920,7 +1995,7 @@ __device__ __forceinline__ void neighbour_interactions_force_j_parallel(
     local.min_ngb_tb = INT_MAX;
     local.has_neighbour = 0;
 
-    if (j_in_range && j_id != i_id) {
+    if (j_live && (hi > 0.f) && j_id != i_id) {
 
       /* Now get stuff done*/
       const float xij = xi - xj;

@@ -375,7 +375,7 @@ void *runner_main(void *data) {
             runner_do_grav_external(r, ci, 1);}
           else if (t->subtype == task_subtype_density){
             #if defined(WITH_GPU) && defined(GPUOFFLOAD_DENSITY)
-            if (offload) {
+            if (offload && runner_gpu_can_offload_hydro_task(t)) {
               runner_gpu_count_hydro_task(r, sched, t);
               
               runner_doself_gpu_density(
@@ -398,7 +398,7 @@ void *runner_main(void *data) {
           } else if (t->subtype == task_subtype_gradient) {
 
 #if defined(WITH_GPU) && defined(GPUOFFLOAD_GRADIENT)
-            if (offload) {
+            if (offload && runner_gpu_can_offload_hydro_task(t)) {
               runner_gpu_count_hydro_task(r, sched, t);
 
               runner_doself_gpu_gradient(
@@ -423,7 +423,7 @@ void *runner_main(void *data) {
           } else if (t->subtype == task_subtype_force) {
 
 #if defined(WITH_GPU) && defined(GPUOFFLOAD_FORCE)
-            if (offload) {
+            if (offload && runner_gpu_can_offload_hydro_task(t)) {
               runner_gpu_count_hydro_task(r, sched, t);
 
               runner_doself_gpu_force(
@@ -498,7 +498,7 @@ void *runner_main(void *data) {
           } else if (t->subtype == task_subtype_density) {
 
 #if defined(WITH_GPU) && defined(GPUOFFLOAD_DENSITY)
-            if (offload) {
+            if (offload && runner_gpu_can_offload_hydro_task(t)) {
               runner_gpu_count_hydro_task(r, sched, t);
 
               runner_dopair_gpu_density(
@@ -518,7 +518,7 @@ void *runner_main(void *data) {
           } else if (t->subtype == task_subtype_gradient) {
 
 #if defined(WITH_GPU) && defined(GPUOFFLOAD_GRADIENT)
-            if (offload) {
+            if (offload && runner_gpu_can_offload_hydro_task(t)) {
               runner_gpu_count_hydro_task(r, sched, t);
 
               runner_dopair_gpu_gradient(
@@ -545,7 +545,7 @@ void *runner_main(void *data) {
           } else if (t->subtype == task_subtype_force) {
 
 #if defined(WITH_GPU) && defined(GPUOFFLOAD_FORCE)
-            if (offload) {
+            if (offload && runner_gpu_can_offload_hydro_task(t)) {
               runner_gpu_count_hydro_task(r, sched, t);
 
               runner_dopair_gpu_force(

@@ -30,6 +30,23 @@
 #include "cell.h"
 #include "gpu_offload_data.h"
 #include "gpu_part_accessors.h"
+#include "timeline.h"
+
+/**
+ * @brief Smoothing length to pack for a particle.
+ *
+ * Inhibited particles (gas converted to a star, swallowed by a black hole or
+ * otherwise removed) stay in the cell arrays until the next rebuild. The CPU
+ * interaction loops skip them both as particle i and as neighbour j. On the
+ * GPU we flag them with h = 0: every neighbour function skips particles with
+ * h <= 0 before using them in any way.
+ *
+ * @param p the #part
+ */
+__attribute__((always_inline)) INLINE static float gpu_part_pack_h(
+    const struct part *restrict p) {
+  return (part_get_time_bin(p) == time_bin_inhibited) ? 0.f : part_get_h(p);
+}
 
 /**
  * @brief Unpacks the density data from GPU buffers into cell's particle arrays
@@ -64,10 +81,9 @@ __attribute__((always_inline)) INLINE static void gpu_unpack_part_density(
 
     struct part *p = &c->hydro.parts[i];
 
-#ifdef SWIFT_DEBUG_CHECKS
-    if (part_is_inhibited(p, e))
-    	error("Don't have a mechanism to deal with inhibited parts yet");
-#endif
+    /* Inhibited particles were packed with h = 0 and excluded on the GPU;
+     * nothing is unpacked into them. */
+    if (part_is_inhibited(p, e)) continue;
 
     /*Check to see if we should unpack particle i*/
     const char depth_i = part_get_depth_h(p);
@@ -103,6 +119,20 @@ __attribute__((always_inline)) INLINE static void gpu_unpack_part_density(
 
     float div_v = part_get_div_v(p) + pr.rot_vx_div_v.w;
     part_set_div_v(p, div_v);
+
+#if defined(CHEMISTRY_EAGLE)
+    /* Add the neighbour sums of the smoothed abundances, exactly where
+     * runner_iact_nonsym_chemistry() accumulates them on the CPU. The
+     * accumulators were zeroed by chemistry_init_part(); the self term and
+     * the normalisation are applied later by chemistry_end_density(). */
+    struct chemistry_part_data *chd = part_get_chemistry_data(p);
+    for (int k = 0; k < GPU_HYDRO_CHEM_ELEMENTS; k++)
+      chd->smoothed_metal_mass_fraction[k] += pr.smoothed_chem[k];
+    chd->smoothed_metal_mass_fraction_total +=
+        pr.smoothed_chem[GPU_HYDRO_CHEM_TOTAL_METALS];
+    chd->smoothed_iron_mass_fraction_from_SNIa +=
+        pr.smoothed_chem[GPU_HYDRO_CHEM_IRON_SNIA];
+#endif
   }
 }
 
@@ -139,10 +169,9 @@ __attribute__((always_inline)) INLINE static void gpu_unpack_part_gradient(
 
     struct part *p = &c->hydro.parts[i];
 
-#ifdef SWIFT_DEBUG_CHECKS
-    if (part_is_inhibited(p, e))
-    	error("Don't have a mechanism to deal with inhibited parts yet");
-#endif
+    /* Inhibited particles were packed with h = 0 and excluded on the GPU;
+     * nothing is unpacked into them. */
+    if (part_is_inhibited(p, e)) continue;
 
     /*Check to see if we should unpack particle i*/
     const char depth_i = part_get_depth_h(p);
@@ -204,10 +233,9 @@ __attribute__((always_inline)) INLINE static void gpu_unpack_part_force(
 
     struct part *restrict p = &c->hydro.parts[i];
 
-#ifdef SWIFT_DEBUG_CHECKS
-    if (part_is_inhibited(p, e))
-    	error("Don't have a mechanism to deal with inhibited parts yet");
-#endif
+    /* Inhibited particles were packed with h = 0 and excluded on the GPU;
+     * nothing is unpacked into them. */
+    if (part_is_inhibited(p, e)) continue;
 
     /*Check to see if we should unpack particle i*/
     const char depth_i = part_get_depth_h(p);
@@ -274,7 +302,7 @@ __attribute__((always_inline)) INLINE static void gpu_pack_part_density(
     ps->x_y.x = x[0];
     ps->x_y.y = x[1];
     ps->z_h.x = x[2];
-    ps->z_h.y = part_get_h(p);
+    ps->z_h.y = gpu_part_pack_h(p);
 
     const float *v = part_get_const_v(p);
     ps->vx_m.x = v[0];
@@ -282,6 +310,15 @@ __attribute__((always_inline)) INLINE static void gpu_pack_part_density(
     ps->vx_m.z = v[2];
     ps->vx_m.w = part_get_mass(p);
 
+#if defined(CHEMISTRY_EAGLE)
+    /* Un-smoothed abundances, in the order of runner_iact_nonsym_chemistry() */
+    const struct chemistry_part_data *chd = part_get_const_chemistry_data(p);
+    for (int k = 0; k < GPU_HYDRO_CHEM_ELEMENTS; k++)
+      ps->chem[k] = chd->metal_mass_fraction[k];
+    ps->chem[GPU_HYDRO_CHEM_TOTAL_METALS] = chd->metal_mass_fraction_total;
+    ps->chem[GPU_HYDRO_CHEM_IRON_SNIA] = chd->iron_mass_fraction_from_SNIa;
+    ps->chem[GPU_HYDRO_CHEM_PADDED - 1] = 0.f;
+#endif
   }
   /*We've packed all the particles. Now insert the cell position
    *  into the count index*/
@@ -321,7 +358,7 @@ __attribute__((always_inline)) INLINE static void gpu_pack_part_gradient(
     ps->x_y.x = x[0];
     ps->x_y.y = x[1];
     ps->z_h.x = x[2];
-    ps->z_h.y = part_get_h(p);
+    ps->z_h.y = gpu_part_pack_h(p);
 
     const float *v = part_get_const_v(p);
     ps->vx_m.x = v[0];
@@ -375,7 +412,7 @@ __attribute__((always_inline)) INLINE static void gpu_pack_part_force(
     dst->p_data.x_y.x = x[0];
     dst->p_data.x_y.y = x[1];
     dst->p_data.z_h.x = x[2];
-    dst->p_data.z_h.y = part_get_h(p);
+    dst->p_data.z_h.y = gpu_part_pack_h(p);
 
     const float *v = part_get_const_v(p);
     dst->p_data.vx_m.x = v[0];
@@ -397,7 +434,10 @@ __attribute__((always_inline)) INLINE static void gpu_pack_part_force(
     dst->p_data.timebin_minngbtimebin.y =
         part_get_timestep_limiter_min_ngb_time_bin(p);
 
-    if (part_get_timestep_limiter_min_ngb_time_bin(p) == 0)
+    /* Inhibited particles (h = 0) are skipped on the GPU; their limiter
+     * data may be stale. */
+    if (part_get_time_bin(p) != time_bin_inhibited &&
+        part_get_timestep_limiter_min_ngb_time_bin(p) == 0)
       error("Zero min timebin");
   }
 

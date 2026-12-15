@@ -27,6 +27,19 @@
 
 #define GPU_HYDRO_ALIGN16 __attribute__((aligned(16)))
 
+/* EAGLE chemistry smoothing on the GPU: the density loop accumulates the
+ * kernel-weighted abundances of runner_iact_nonsym_chemistry(). The order is
+ * the 9 element mass fractions, then the total metal mass fraction, then the
+ * iron mass fraction from SNIa. One float of padding keeps 16-byte multiples.
+ */
+#if defined(CHEMISTRY_EAGLE)
+#define GPU_HYDRO_CHEM_ELEMENTS 9
+#define GPU_HYDRO_CHEM_COUNT 11
+#define GPU_HYDRO_CHEM_PADDED 12
+#define GPU_HYDRO_CHEM_TOTAL_METALS 9
+#define GPU_HYDRO_CHEM_IRON_SNIA 10
+#endif
+
 #if defined(WITH_CUDA)
 
 /* CUDA vector types work in both C and C++ */
@@ -110,6 +123,11 @@ struct gpu_part_data_d {
 
   /*! Particle predicted velocity and mass -> ux, uy, uz, m */
   HYDRO_FLOAT4 vx_m GPU_HYDRO_ALIGN16;
+
+#if defined(CHEMISTRY_EAGLE)
+  /*! Un-smoothed abundances of the particle (see GPU_HYDRO_CHEM_COUNT) */
+  float chem[GPU_HYDRO_CHEM_PADDED] GPU_HYDRO_ALIGN16;
+#endif
 #endif
 };
 
@@ -147,6 +165,11 @@ struct gpu_part_recv_d {
 
   /*! Particle velocity curl; rot_ux and velocity divergence; div_v */
   HYDRO_FLOAT4 rot_vx_div_v;
+
+#if defined(CHEMISTRY_EAGLE)
+  /*! Neighbour sums of m_j * X_j * W(r_ij, h_i) (see GPU_HYDRO_CHEM_COUNT) */
+  float smoothed_chem[GPU_HYDRO_CHEM_PADDED];
+#endif
 #endif
 };
 

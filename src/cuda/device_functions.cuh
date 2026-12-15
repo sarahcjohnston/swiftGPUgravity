@@ -23,6 +23,9 @@
 
 #include <math.h>
 
+/* Compile-time whitelist of the configurations the GPU hydro path supports */
+#include "gpu_hydro_guards.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -36,25 +39,67 @@ extern "C" {
 
 // Is this even necessary? Probably not as our code will operate differently
 #define num_cuda_threads 128
-#define hydro_dimension 3.f
 
-/// Here we define stuff from kernel_hydro.h when using cubic_spline_kernel.
-/// Will worry about sorting 'if statements for different kernels later////
-/* First some powers of gamma = H/h */
-#define kernel_gamma ((float)(1.825742))
-#define kernel_gamma_inv ((float)(1. / kernel_gamma))
-#define kernel_gamma2 ((float)(kernel_gamma * kernel_gamma))
-#define kernel_ivals 2
-#define kernel_degree 3 /*!< Degree of the polynomial */
-#define kernel_gamma_dim ((float)(kernel_gamma * kernel_gamma * kernel_gamma))
-#define kernel_gamma_dim_plus_one \
-  ((float)(kernel_gamma * kernel_gamma * kernel_gamma * kernel_gamma))
-#define kernel_gamma_inv_dim \
-  ((float)(1. / (kernel_gamma * kernel_gamma * kernel_gamma)))
-#define kernel_gamma_inv_dim_plus_one \
-  ((float)(1. / (kernel_gamma * kernel_gamma * kernel_gamma * kernel_gamma)))
-#define kernel_ivals_f ((float)kernel_ivals) /*!< Number of branches */
-#define kernel_constant ((float)(16. * M_1_PI))
+/* The GPU hydro kernels are written for three dimensions only. */
+#if !defined(HYDRO_DIMENSION_3D)
+#error "GPU hydro device code requires HYDRO_DIMENSION_3D."
+#endif
+
+/* Kernel constants come from the host header kernel_hydro.h itself, so the
+ * device always uses the configured kernel. The device code has been checked
+ * against these two kernels only; anything else must not silently fall
+ * back. */
+#if !defined(CUBIC_SPLINE_KERNEL) && !defined(WENDLAND_C2_KERNEL)
+#error \
+    "GPU hydro device code supports only the cubic-spline and Wendland-C2 kernels."
+#endif
+#include "gpu_mapping.h"
+
+/* kernel_hydro.h includes dimension.h, whose host SIMD functions (C casts
+ * to the vector union) nvcc's C++ front end rejects when SWIFT is built with
+ * hand vectorisation; config.h, which has no include guard, is included
+ * again by every header, so the vectorisation cannot be switched off for
+ * this include. The device code needs nothing from dimension.h but
+ * hydro_dimension: skip it. */
+#ifndef SWIFT_DIMENSION_H
+#define SWIFT_DIMENSION_H
+#endif
+#ifndef hydro_dimension
+#define hydro_dimension 3.f
+#endif
+#include "kernel_hydro.h"
+
+/* The kernel tables of kernel_hydro.h are host arrays, which device code
+ * cannot read. Device copies in constant memory are filled from them by
+ * d_kernel_upload_tables(), which must run once per device before any hydro
+ * kernel (runner_gpu_init() does it through gpu_upload_kernel_hydro_tables()).
+ */
+__constant__ float d_kernel_poly_origin[kernel_poly_ivals + 1];
+__constant__ float
+    d_kernel_poly_coeffs[(kernel_poly_degree + 1) * (kernel_poly_ivals + 1)];
+
+/**
+ * @brief Copies the host kernel tables to the current device.
+ *
+ * @return GPUSuccess or the first GPU runtime error.
+ */
+static GPUError d_kernel_upload_tables(void) {
+#if defined(WITH_HIP)
+  GPUError err =
+      hipMemcpyToSymbol(HIP_SYMBOL(d_kernel_poly_origin), kernel_poly_origin,
+                        sizeof(kernel_poly_origin));
+  if (err != GPUSuccess) return err;
+  return hipMemcpyToSymbol(HIP_SYMBOL(d_kernel_poly_coeffs), kernel_poly_coeffs,
+                           sizeof(kernel_poly_coeffs));
+#else
+  GPUError err = cudaMemcpyToSymbol(d_kernel_poly_origin, kernel_poly_origin,
+                                    sizeof(kernel_poly_origin));
+  if (err != GPUSuccess) return err;
+  return cudaMemcpyToSymbol(d_kernel_poly_coeffs, kernel_poly_coeffs,
+                            sizeof(kernel_poly_coeffs));
+#endif
+}
+
 /*! Cosmology default beta=3.0.
  * Alpha can be set in the parameter file.
  * Beta is defined as in e.g. Price (2010) Eqn (103) */
@@ -82,8 +127,7 @@ __device__ float d_pow_dimension_plus_one(float x) {
 
 #else
 
-  error("The dimension is not defined !");
-  return 0.f;
+#error "GPU hydro device code: the dimension is not defined or unsupported."
 
 #endif
 }
@@ -115,8 +159,8 @@ __device__ float d_pow_three_gamma_minus_five_over_two(float x) {
 
 #else
 
-  error("The adiabatic index is not defined !");
-  return 0.f;
+#error \
+    "GPU hydro device code: the adiabatic index is not defined or unsupported."
 
 #endif
 }
@@ -136,33 +180,31 @@ __device__ float d_pow_three_gamma_minus_five_over_two(float x) {
 __device__ void d_kernel_deval(float u, float *__restrict__ W,
                                float *__restrict__ dW_dx) {
 
-  /* Go to the range [0,1[ from [0,H[ */
-  const float x = u * kernel_gamma_inv;
+  /* Same arithmetic as kernel_deval() in kernel_hydro.h, including the
+   * min/max comparisons of minmax.h, so that host and device agree bit for
+   * bit when both use strict IEEE arithmetic. */
 
-  /* Pick the correct branch of the kernel */
-  const int temp = (int)(x * kernel_ivals_f);
-  const int ind = temp > kernel_ivals ? kernel_ivals : temp;
-  static const float kernel_coeffs[(kernel_degree + 1) * (kernel_ivals + 1)] = {
-      3.f,  -3.f, 0.f,  0.5f, /* 0 < u < 0.5 */
-      -1.f, 3.f,  -3.f, 1.f,  /* 0.5 < u < 1 */
-      0.f,  0.f,  0.f,  0.f}; /* 1 < u */
-  const float *const coeffs = &kernel_coeffs[ind * (kernel_degree + 1)];
-  /* First two terms of the polynomial ... */
-  float w = coeffs[0] * x + coeffs[1];
-  float dw_dx = coeffs[0];
+  /* Pick the correct branch of the kernel (kernel_poly_index()) */
+  const float uc = u < kernel_gamma ? u : kernel_gamma;
+  const int temp = (int)(uc * kernel_poly_ivals_over_gamma);
+  const int ind = (u >= kernel_gamma) ? kernel_poly_ivals : temp;
+  const float *const coeffs =
+      &d_kernel_poly_coeffs[ind * (kernel_poly_degree + 1)];
 
-  /* ... and the rest of them */
-  for (int k = 2; k <= kernel_degree; k++) {
-    dw_dx = dw_dx * x + w;
-    w = x * w + coeffs[k];
+  /* Local variable (exact near the edge of the support) */
+  const float t = u - d_kernel_poly_origin[ind];
+
+  /* Horner's scheme for the polynomial and its derivative */
+  float w = coeffs[0];
+  float dw_dx = 0.f;
+  for (int k = 1; k <= kernel_poly_degree; k++) {
+    dw_dx = dw_dx * t + w;
+    w = w * t + coeffs[k];
   }
 
-  w = fmaxf(w, 0.f);
-  dw_dx = fminf(dw_dx, 0.f);
-
-  /* Return everything */
-  *W = w * kernel_constant * kernel_gamma_inv_dim;
-  *dW_dx = dw_dx * kernel_constant * kernel_gamma_inv_dim_plus_one;
+  /* Return everything (normalisation already in the coefficients) */
+  *W = w > 0.f ? w : 0.f;
+  *dW_dx = dw_dx < 0.f ? dw_dx : 0.f;
 }
 
 /*Function which compares two floats using int CUDA intrinsics*/

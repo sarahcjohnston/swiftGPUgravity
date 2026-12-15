@@ -55,6 +55,16 @@ extern "C" {
 /* #include <cuda_runtime.h> */
 
 /**
+ * @brief Copies the hydro kernel tables of kernel_hydro.h to the current
+ * device. Must be called once per device before any hydro launch.
+ *
+ * @return 0 on success, the CUDA error code otherwise.
+ */
+int gpu_upload_kernel_hydro_tables(void) {
+  return (int)d_kernel_upload_tables();
+}
+
+/**
  * @brief Launch the density computation on the GPU for a bundle of leaf cells.
  *
  * @param d_parts_send array on device containing particle data

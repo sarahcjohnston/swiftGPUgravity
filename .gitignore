@@ -142,6 +142,13 @@ tests/testSPHStep
 tests/testExp
 tests/testErfc
 tests/testKernel
+tests/testGpuKernel
+tests/testGpuHydroPairs
+tests/testGpuHydroRecursion
+/gpu_grav.d
+/gpu_hydro.d
+/tests/gpu/testGpu*.d
+/tests/gpu-objects.stamp
 tests/testKernelAccuracy
 tests/testKernelGrav
 tests/testKernelLongGrav
